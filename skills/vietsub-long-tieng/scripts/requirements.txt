@@ -1,0 +1,8 @@
+numpy
+opencv-python
+rapidocr_onnxruntime
+piper-tts
+edge-tts
+deep-translator
+wordninja
+fonttools

@@ -1,0 +1,12 @@
+# Cách đọc riêng cho giọng lồng tiếng: <chữ trên phụ đề>=<cách đọc>
+# Mỗi dòng một từ. Dòng bắt đầu bằng # là ghi chú. Số (1860, 12…) được tự đọc thành chữ.
+Thế chiến II=Thế chiến hai
+Thế chiến I=Thế chiến một
+Vladivostok=Vla-đi-vô-xtốc
+Russky=Rút-xki
+Olight=Ô lai
+Pro=Prô
+OK=ô kê
+boong-ke=boong ke
+YouTube=Diu túp
+TikTok=Tíc tóc
