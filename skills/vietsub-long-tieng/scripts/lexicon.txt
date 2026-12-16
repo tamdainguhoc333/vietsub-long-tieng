@@ -10,3 +10,5 @@ OK=ô kê
 boong-ke=boong ke
 YouTube=Diu túp
 TikTok=Tíc tóc
+VND=đồng
+VNĐ=đồng
