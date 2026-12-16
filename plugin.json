@@ -1,8 +1,8 @@
 {
   "name": "vietsub-long-tieng",
   "displayName": "Vietsub + Lồng Tiếng Việt",
-  "description": "Làm vietsub và lồng tiếng Việt cho video có phụ đề cứng (tiếng Trung, tiếng Anh, TikTok/Douyin dọc hoặc vlog ngang): đọc phụ đề bằng OCR, dịch tự nhiên, làm mờ phụ đề cũ, lồng giọng Việt (VieNeu, Edge, Piper), phụ đề karaoke kiểu TikTok và làm chậm video cho khớp lời.",
-  "version": "1.0.0",
+  "description": "Làm vietsub và lồng tiếng Việt cho video có phụ đề cứng (tiếng Trung, tiếng Anh, TikTok/Douyin dọc hoặc vlog ngang): đọc phụ đề bằng OCR, dịch tự nhiên, tự động quy đổi tiền tệ sang VND theo tỉ giá hiện tại, làm mờ động ôm sát từng câu phụ đề cũ, lồng giọng Việt (VieNeu, Edge, Piper), phụ đề karaoke kiểu TikTok (tô sáng hoặc phát sáng từng từ) và làm chậm video cho khớp lời.",
+  "version": "1.3.0",
   "suggestedPrompts": [
     "Làm vietsub và lồng tiếng Việt giọng Ngọc Huyền cho video này",
     "Trích xuất phụ đề cứng và dịch sang tiếng Việt tự nhiên cho video TikTok",
