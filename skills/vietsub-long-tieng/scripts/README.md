@@ -46,6 +46,8 @@ Mỗi giọng ra một file riêng, nên muốn đổi giọng chỉ cần kéo 
 | `vi_dub.srt` | Lời sẽ được đọc. Xoá dòng nào thì dòng đó giữ tiếng gốc. |
 | `lexicon.txt` | Cách đọc tên riêng, ví dụ `Vladivostok=Vla-đi-vô-xtốc`. Các con số được tự đọc thành chữ. |
 | `blur_box.json` | Vùng làm mờ phụ đề cũ `[x, y, rộng, cao]`, tính theo tỉ lệ khung hình. |
+| `ui_boxes.json` | Vùng UI/watermark/disclaimer góc tự dò được để làm mờ và chèn đè nhận diện kênh. |
+| `brand/brand.json` | Bộ nhận diện kênh gắn sẵn (**NHỮNG ĐIỀU ÍT AI BIẾT**: avatar, ảnh bìa, màu sắc, câu báo quảng cáo). |
 | `overlays.json` | Chữ chú thích trên hình cần dịch: `[{"start","end","box":[x,y,w,h],"text"}]`. |
 
 **Mẹo dịch hay hơn Google:** gửi `zh.srt` cho Claude, nhờ dịch theo văn nói, giữ nguyên số dòng và thời gian. Đặt `vi.srt` nhận được vào thư mục `_work` rồi chạy lại file .bat.
@@ -66,7 +68,10 @@ Tuỳ chọn hay dùng:
 |---|---|
 | `--fps 30 --crf 23` | File nhẹ hơn khoảng 3 lần, hình vẫn nét. |
 | `--slow 1.25` | Làm chậm video gốc (35 giây thành 44 giây) để giọng Việt đọc đủ câu, không phải đọc vội. Hợp với video TikTok nói nhanh. |
-| `--style karaoke` / `classic` | Kiểu phụ đề. `karaoke` là chữ to kiểu TikTok, mỗi cụm ≤ 5 từ, từ đang đọc sáng vàng và phóng to. Mặc định video dọc dùng `karaoke`, video ngang dùng `classic`. |
+| `--style karaoke` / `karaoke-glow` / `classic` | Kiểu phụ đề. `karaoke` là chữ kiểu TikTok, từ đang đọc sáng vàng và phóng to; `karaoke-glow` chỉ phát sáng chữ không phóng to. Tuỳ chỉnh thêm với `--karaoke-max-words` (mặc định 5 dọc / 9 ngang), `--karaoke-max-chars`, `--karaoke-scale`. |
+| `--brand-pos auto` / `top-left` / `top-right` / `bottom-left` / `bottom-right` | Vị trí chèn avatar + tên kênh (`auto` = đè lên UI/disclaimer góc vừa dò, hoặc `top-left`). |
+| `--no-brand` / `--no-blur-ui` | Tắt chèn nhận diện kênh / tắt tự dò và làm mờ UI, disclaimer ở các góc. |
+| `--translate-ads` | (lệnh `translate`) Vẫn dịch quảng cáo thay vì thay bằng `Quảng Cáo Tạm Không Dịch`. |
 | `--height 0` | Giữ nguyên độ phân giải gốc. Mặc định là 1080p. |
 | `--ref-audio mau.wav` | VieNeu nhân bản giọng từ đoạn mẫu 3–8 giây. Chỉ dùng giọng bạn được phép dùng. |
 | `--vieneu-mode v3nano` | VieNeu bản nhẹ, dành cho máy yếu. |

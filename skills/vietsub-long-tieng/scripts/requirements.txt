@@ -6,3 +6,4 @@ edge-tts
 deep-translator
 wordninja
 fonttools
+Pillow

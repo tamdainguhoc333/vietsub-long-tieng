@@ -1,0 +1,22 @@
+{
+  "channel_name": "NHỮNG ĐIỀU ÍT AI BIẾT",
+  "tagline": "KHOA HỌC • MẸO HAY • KHÁM PHÁ MỖI NGÀY",
+  "avatar": "avatar_nhung_dieu_it_ai_biet.jpg",
+  "cover": "anh_bia_nhung_dieu_it_ai_biet.jpg",
+  "source_dir": "c:\\Users\\ngqmi\\OneDrive\\Máy tính\\Kênh mới\\Nhung Dieu It Ai Biet\\Bo_Nhan_Dien_FB",
+  "enabled": true,
+  "default_corner": "top-left",
+  "ad_placeholder_text": "Quảng Cáo Tạm Không Dịch",
+  "badge": {
+    "height_ratio_landscape": 0.068,
+    "height_ratio_portrait": 0.052,
+    "margin_x_ratio": 0.014,
+    "margin_y_ratio": 0.014,
+    "bg_rgba": [9, 24, 42, 138],
+    "border_rgba": [224, 188, 110, 145],
+    "text_top_rgb": [255, 255, 255],
+    "text_bottom_rgb": [244, 224, 176],
+    "text_stroke_rgb": [188, 138, 52],
+    "text_glow_rgba": [255, 212, 108, 120]
+  }
+}

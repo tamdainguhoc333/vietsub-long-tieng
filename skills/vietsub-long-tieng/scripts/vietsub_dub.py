@@ -30,7 +30,54 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
+BRAND_DIR = HERE / "brand"
+DEFAULT_AD_TEXT = "Quảng Cáo Tạm Không Dịch"
 DEFAULT_REGION = (0.10, 0.855, 0.80, 0.13)  # x, y, w, h (tỉ lệ khung hình) vùng tìm phụ đề cũ
+
+
+def load_brand_config(path=None):
+    """Đọc cấu hình bộ nhận diện kênh (mặc định: scripts/brand/brand.json)."""
+    p = Path(path) if path else (BRAND_DIR / "brand.json")
+    if not p.exists():
+        return None, None
+    try:
+        cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None, None
+    if not isinstance(cfg, dict):
+        return None, None
+    return cfg, p.resolve().parent
+
+
+def normalize_ad_text(text, ad_text=DEFAULT_AD_TEXT):
+    import unicodedata
+    s = unicodedata.normalize("NFC", str(text or "")).replace("\n", " ").strip().lower()
+    return re.sub(r"[\s\-–—:;,.!?…()\"“”'’]+", " ", s).strip()
+
+
+def is_ad_notice(text, ad_text=DEFAULT_AD_TEXT):
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    if re.match(r"^\s*\[(ad|qc)\](?:\s|$|:|-)", raw, re.IGNORECASE):
+        return True
+    norm = normalize_ad_text(raw, ad_text)
+    target = normalize_ad_text(ad_text, ad_text)
+    return norm in {target, "quảng cáo tạm không dịch"}
+
+
+def _merge_ad_subs(items, ad_text=DEFAULT_AD_TEXT, max_gap=1.5):
+    """Gộp các dòng quảng cáo liên tiếp thành 1 khối duy nhất để hiệu ứng phát sáng không nháy."""
+    out = []
+    for it in items:
+        if is_ad_notice(it["text"], ad_text):
+            if out and out[-1].get("_is_ad") and it["start"] - out[-1]["end"] <= max_gap:
+                out[-1]["end"] = max(out[-1]["end"], it["end"])
+            else:
+                out.append({"start": it["start"], "end": it["end"], "text": ad_text, "_is_ad": True})
+        else:
+            out.append({"start": it["start"], "end": it["end"], "text": it["text"], "_is_ad": False})
+    return out
 
 
 # ----------------------------------------------------------------------------- tiện ích chung
@@ -186,6 +233,189 @@ def fix_glued_words(text):
         out.append(tok)
     words = " ".join(out).split()
     return " ".join(w for w in words if len(w) > 1 or w.lower() in ("a", "i") or w.isdigit())
+
+
+_UI_DISCLAIMER_RE = re.compile(
+    r"(即梦|可灵|剪映|抖音|快手|哔哩|bilibili|douyin|kling|jimeng|capcut|runway|sora|vidu|"
+    r"海螺|豆包|通义|万相|pixverse|luma|web端|本视频由|制作|生成|仅供参考|仅供娱乐|纯属虚构|"
+    r"剧情演绎|请勿模仿|专业动作|危险动作|免责|声明|水印|视频号|小红书|公众号|抖音号|"
+    r"watermark|disclaimer|generated|\bAI\b)",
+    re.IGNORECASE,
+)
+_UI_STRONG_RE = re.compile(
+    r"(即梦|可灵|本视频由|AI生成|仅供参考|仅供娱乐|纯属虚构|剧情演绎|请勿模仿)",
+    re.IGNORECASE,
+)
+
+
+def _boxes_overlap(a, b, pad=0.0):
+    ax0, ay0, ax1, ay1 = a[0] - pad, a[1] - pad, a[2] + pad, a[3] + pad
+    bx0, by0, bx1, by1 = b[0], b[1], b[2], b[3]
+    return ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0
+
+
+def detect_ui_regions(video, sub_box=None, n=16):
+    """Tự dò watermark/logo/disclaimer ở dải trên và dưới khung hình (không chạm vùng phụ đề)."""
+    from rapidocr_onnxruntime import RapidOCR
+    dur = probe_duration(video)
+    tmp = Path(tempfile.mkdtemp(prefix="uiscan_"))
+    try:
+        run([
+            "ffmpeg", "-y", "-v", "error", "-i", str(video),
+            "-vf", f"fps={n / max(dur, 1):.5f},scale=1280:-2",
+            "-frames:v", str(n), "-q:v", "3", str(tmp / "f_%02d.jpg"),
+        ])
+        frames = sorted(tmp.glob("f_*.jpg"))
+        if not frames:
+            return []
+        eng = RapidOCR(
+            use_angle_cls=False,
+            det_model_path=None,  # rapidocr bản cũ (sandbox Claude) báo KeyError nếu thiếu
+            det_limit_side_len=960,
+            intra_op_num_threads=int(os.environ.get("OCR_THREADS", "2")),
+            inter_op_num_threads=1,
+        )
+        sub_xyxy = None
+        if sub_box and len(sub_box) == 4:
+            sub_xyxy = (sub_box[0], sub_box[1], sub_box[0] + sub_box[2], sub_box[1] + sub_box[3])
+
+        detections = []
+        for fi, f in enumerate(frames):
+            im = imread(f)
+            if im is None:
+                continue
+            H0, W0 = im.shape[:2]
+            strips = [
+                ("top", im[:max(1, int(H0 * 0.18)), :], 0.0),
+                ("bottom", im[int(H0 * 0.84):, :], int(H0 * 0.84)),
+            ]
+            for strip_name, crop, y_off_px in strips:
+                if crop.size == 0:
+                    continue
+                r, _ = eng(crop)
+                raw_items = []
+                for b, txt, c in (r or []):
+                    conf = float(c)
+                    txt_clean = txt.strip()
+                    if conf < 0.50 or (len(txt_clean) < 2 and txt_clean.upper() != "AI"):
+                        continue
+                    xs = [p[0] / W0 for p in b]
+                    ys = [(p[1] + y_off_px) / H0 for p in b]
+                    x0, x1 = max(0.0, min(xs)), min(1.0, max(xs))
+                    y0, y1 = max(0.0, min(ys)), min(1.0, max(ys))
+                    if strip_name == "bottom" and sub_xyxy and _boxes_overlap(sub_xyxy, (x0, y0, x1, y1), pad=0.02):
+                        continue
+                    raw_items.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "text": txt_clean, "conf": conf})
+                if not raw_items:
+                    continue
+                # Gộp các mảnh chữ nằm cùng hàng ngang (vd: 即梦 + AI + 本视频由即梦web端制作)
+                raw_items.sort(key=lambda d: (d["x0"], d["y0"]))
+                merged = []
+                for d in raw_items:
+                    placed = False
+                    for m in merged:
+                        h1, h2 = m["y1"] - m["y0"], d["y1"] - d["y0"]
+                        v_ov = min(m["y1"], d["y1"]) - max(m["y0"], d["y0"])
+                        h_gap = max(0.0, d["x0"] - m["x1"], m["x0"] - d["x1"])
+                        if v_ov >= 0.45 * min(h1, h2) and h_gap <= 0.06:
+                            m["x0"], m["y0"] = min(m["x0"], d["x0"]), min(m["y0"], d["y0"])
+                            m["x1"], m["y1"] = max(m["x1"], d["x1"]), max(m["y1"], d["y1"])
+                            m["text"] = f"{m['text']} {d['text']}"
+                            m["conf"] = max(m["conf"], d["conf"])
+                            placed = True
+                            break
+                    if not placed:
+                        merged.append(dict(d))
+                for m in merged:
+                    xmid = 0.5 * (m["x0"] + m["x1"])
+                    ymid = 0.5 * (m["y0"] + m["y1"])
+                    corner = None
+                    if ymid < 0.16 and m["x0"] < 0.35 and xmid < 0.45:
+                        corner = "top-left"
+                    elif ymid < 0.16 and m["x1"] > 0.65 and xmid > 0.55:
+                        corner = "top-right"
+                    elif ymid < 0.14 and 0.35 <= xmid <= 0.65:
+                        corner = "top-center"
+                    elif ymid > 0.84 and m["x1"] < 0.42:
+                        corner = "bottom-left"
+                    elif ymid > 0.84 and m["x0"] > 0.58:
+                        corner = "bottom-right"
+                    if corner:
+                        m["corner"] = corner
+                        m["frame"] = fi
+                        m["ymid"] = ymid
+                        detections.append(m)
+
+        # Gom cụm trong từng góc
+        by_corner = {}
+        for d in detections:
+            by_corner.setdefault(d["corner"], []).append(d)
+
+        results = []
+        total = len(frames)
+        for corner, items in by_corner.items():
+            clusters = []
+            for d in items:
+                best_cl = None
+                for cl in clusters:
+                    cy = float(np.mean([x["ymid"] for x in cl]))
+                    cx0 = min(x["x0"] for x in cl)
+                    cx1 = max(x["x1"] for x in cl)
+                    h_ov = min(cx1, d["x1"]) > max(cx0, d["x0"])
+                    if abs(d["ymid"] - cy) < 0.04 and (h_ov or abs(d["x0"] - cx0) < 0.08):
+                        best_cl = cl
+                        break
+                if best_cl is not None:
+                    best_cl.append(d)
+                else:
+                    clusters.append([d])
+            for cl in clusters:
+                hits = len({x["frame"] for x in cl})
+                max_conf = max(x["conf"] for x in cl)
+                best_text = max((x["text"] for x in cl), key=lambda s: (bool(_UI_DISCLAIMER_RE.search(s)), len(s)))
+                kw_match = any(_UI_DISCLAIMER_RE.search(x["text"]) for x in cl)
+                strong_match = any(_UI_STRONG_RE.search(x["text"]) and x["conf"] >= 0.80 for x in cl)
+                y0s = [x["y0"] for x in cl]
+                x0s = [x["x0"] for x in cl]
+                keep_kw = kw_match and (hits >= 2 or strong_match)
+                keep_persist = (hits >= max(3, int(0.25 * total)) and len(best_text) >= 2
+                                and float(np.std(y0s)) < 0.015 and float(np.std(x0s)) < 0.03)
+                if not (keep_kw or keep_persist):
+                    continue
+                x0 = float(np.percentile([x["x0"] for x in cl], 5))
+                y0 = float(np.percentile([x["y0"] for x in cl], 5))
+                x1 = float(np.percentile([x["x1"] for x in cl], 95))
+                y1 = float(np.percentile([x["y1"] for x in cl], 95))
+                bh = max(0.01, y1 - y0)
+                pad_x = 0.012
+                pad_y = max(0.010, bh * 0.22)
+                x0 = max(0.0, x0 - pad_x)
+                x1 = min(1.0, x1 + pad_x)
+                y0 = max(0.0, y0 - pad_y)
+                y1 = min(1.0, y1 + pad_y)
+                if corner in ("top-left", "bottom-left") and x0 < 0.09:
+                    x0 = max(0.0, x0 - max(0.04, bh * 1.4))
+                    if x0 < 0.015:
+                        x0 = 0.0
+                if corner in ("top-right", "bottom-right") and x1 > 0.91:
+                    x1 = min(1.0, x1 + max(0.04, bh * 1.4))
+                    if x1 > 0.985:
+                        x1 = 1.0
+                if y0 < 0.015:
+                    y0 = 0.0
+                if y1 > 0.985:
+                    y1 = 1.0
+                results.append({
+                    "corner": corner,
+                    "box": [round(x0, 4), round(y0, 4), round(max(0.02, x1 - x0), 4), round(max(0.02, y1 - y0), 4)],
+                    "text": best_text,
+                    "hits": hits,
+                    "total": total,
+                    "conf": round(max_conf, 3),
+                })
+        return results
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def detect_region(video, eng, n=48):
@@ -468,6 +698,17 @@ def cmd_extract(args):
     box = box or det_blur or [x, y, w, h]
     (work / "blur_box.json").write_text(json.dumps({"blur_box": box}), encoding="utf-8")
     print(f"[extract] vùng làm mờ đề xuất (x,y,w,h): {box}")
+    ui_path = work / "ui_boxes.json"
+    if not ui_path.exists():
+        print("[extract] Đang dò UI / watermark / disclaimer ở các góc…")
+        ui_regions = detect_ui_regions(video, sub_box=box)
+        ui_path.write_text(json.dumps({"version": 1, "regions": ui_regions}, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+        if ui_regions:
+            desc = "; ".join(f"{r['corner']} ({r['text'][:30]})" for r in ui_regions)
+            print(f"[extract] Phát hiện {len(ui_regions)} vùng UI/disclaimer: {desc}")
+        else:
+            print("[extract] Không phát hiện UI/disclaimer cố định ở các góc.")
 
 
 # ----------------------------------------------------------------------------- 2) TRANSLATE + CURRENCY -> VND
@@ -589,6 +830,13 @@ def convert_currencies_to_vnd(text, rates=None):
     return _CURRENCY_RE.sub(repl, text)
 
 
+_AD_CUE_RE = re.compile(
+    r"(左下角小黄车|小黄车|点击下方链接|评论区置顶链接|领券下单|本视频由.{1,15}赞助|感谢.{1,15}赞助|"
+    r"恰饭|立即下单|戳下方链接|点击购物车|sponsored\s+by)",
+    re.IGNORECASE,
+)
+
+
 def cmd_translate(args):
     import time
     try:
@@ -599,6 +847,10 @@ def cmd_translate(args):
     texts = [it["text"].replace("\n", " ").strip() for it in items]
     texts = [t.lower().capitalize() if t.isupper() else t for t in texts]  # CHỮ IN HOA -> câu thường
     tr = GoogleTranslator(source=args.source, target="vi")
+    brand_cfg, _ = load_brand_config()
+    ad_text = (brand_cfg or {}).get("ad_placeholder_text", DEFAULT_AD_TEXT)
+    skip_ads = not getattr(args, "translate_ads", False)
+    ad_indices = {i for i, t in enumerate(texts) if skip_ads and (_AD_CUE_RE.search(t) or is_ad_notice(t, ad_text))}
 
     # lưu tiến độ để chạy lại không phải dịch từ đầu
     cache_path = Path(str(args.out) + ".dang_dich.json")
@@ -608,6 +860,8 @@ def cmd_translate(args):
             cache = {int(k): v for k, v in json.loads(cache_path.read_text(encoding="utf-8")).items()}
         except Exception:
             cache = {}
+    for i in ad_indices:
+        cache[i] = ad_text
 
     def save():
         cache_path.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
@@ -627,6 +881,8 @@ def cmd_translate(args):
                 time.sleep(w)
 
     todo = [i for i in range(len(texts)) if i not in cache]
+    if ad_indices:
+        print(f"[translate] Bỏ qua {len(ad_indices)} dòng quảng cáo -> '{ad_text}'")
     print(f"[translate] Dịch {len(todo)}/{len(texts)} dòng bằng Google Translate (gộp nhiều dòng mỗi lần gửi)…")
     k = 0
     while k < len(todo):
@@ -651,6 +907,9 @@ def cmd_translate(args):
 
     rates = None if getattr(args, "keep_currency", False) else fetch_vnd_rates()
     for i, it in enumerate(items):
+        if i in ad_indices:
+            it["text"] = ad_text
+            continue
         txt = cache.get(i, it["text"])
         if rates is not None:
             txt = convert_currencies_to_vnd(txt, rates)
@@ -717,7 +976,9 @@ def load_lexicon(path):
     return lex
 
 
-def to_speech_text(text, lex):
+def to_speech_text(text, lex, ad_text=DEFAULT_AD_TEXT):
+    if is_ad_notice(text, ad_text):
+        return ""
     s = text.replace("\n", " ")
     s = re.sub(r"\([^)]*\)|（[^）]*）", " ", s)          # bỏ chú thích trong ngoặc
     for a, b in lex:
@@ -735,10 +996,12 @@ def to_speech_text(text, lex):
 
 def cmd_script(args):
     lex = load_lexicon(args.lexicon)
+    brand_cfg, _ = load_brand_config()
+    ad_text = (brand_cfg or {}).get("ad_placeholder_text", DEFAULT_AD_TEXT)
     items = read_srt(args.srt)
     out = []
     for it in items:
-        s = to_speech_text(it["text"], lex)
+        s = to_speech_text(it["text"], lex, ad_text=ad_text)
         if s:
             out.append({"start": it["start"], "end": it["end"], "text": s})
     write_srt(args.out, out)
@@ -1061,10 +1324,139 @@ def ass_time(t):
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
-def write_ass(path, items, W, H, box, font, size_ratio, notes=()):
+def render_brand_badge_png(out_path, brand_cfg, brand_dir, W, H, fontpath):
+    """Vẽ huy hiệu avatar tròn + tên kênh theo phong cách bộ nhận diện, xuất PNG RGBA độ nét cao."""
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+    bcfg = brand_cfg.get("badge") or {}
+    ss = 2
+    short = min(W, H)
+    ratio = bcfg.get("height_ratio_landscape", 0.068) if W >= H else bcfg.get("height_ratio_portrait", 0.052)
+    base_h = max(44, min(110, int(round(short * float(ratio)))))
+    max_w = int(round(W * (0.36 if W >= H else 0.58)))
+    name = str(brand_cfg.get("channel_name") or "NHỮNG ĐIỀU ÍT AI BIẾT").strip()
+    fp = str(fontpath) if fontpath and Path(fontpath).exists() else str(HERE / "fonts" / "BeVietnamPro-Bold.ttf")
+
+    def measure(h_val):
+        av_d_ = max(24, int(round(h_val * 0.84)))
+        fs_ = max(14, int(round(h_val * 0.44)))
+        pad_l_ = max(6, int(round(h_val * 0.12)))
+        gap_ = max(8, int(round(h_val * 0.20)))
+        pad_r_ = max(14, int(round(h_val * 0.34)))
+        font_ = ImageFont.truetype(fp, fs_ * ss)
+        probe = ImageDraw.Draw(Image.new("RGBA", (10, 10), (0, 0, 0, 0)))
+        bb_ = probe.textbbox((0, 0), name, font=font_)
+        tw_ = (bb_[2] - bb_[0]) / ss
+        total_w_ = pad_l_ + av_d_ + gap_ + tw_ + pad_r_
+        return av_d_, fs_, pad_l_, gap_, pad_r_, font_, bb_, total_w_
+
+    av_d, fs, pad_l, gap, pad_r, font, bb, total_w = measure(base_h)
+    if total_w > max_w and total_w > 0:
+        scale_f = max_w / total_w
+        base_h = max(32, int(round(base_h * scale_f)))
+        av_d, fs, pad_l, gap, pad_r, font, bb, total_w = measure(base_h)
+
+    bw = max(2, (int(round(min(max_w, total_w))) + 1) // 2 * 2)
+    bh = max(2, (base_h + 1) // 2 * 2)
+    cw, ch = bw * ss, bh * ss
+
+    canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    bg_rgba = tuple(int(v) for v in bcfg.get("bg_rgba", [9, 24, 42, 138]))
+    border_rgba = tuple(int(v) for v in bcfg.get("border_rgba", [224, 188, 110, 145]))
+    text_top = tuple(int(v) for v in bcfg.get("text_top_rgb", [255, 255, 255]))
+    text_bot = tuple(int(v) for v in bcfg.get("text_bottom_rgb", [244, 224, 176]))
+    stroke_rgb = tuple(int(v) for v in bcfg.get("text_stroke_rgb", [188, 138, 52]))
+    glow_rgba = tuple(int(v) for v in bcfg.get("text_glow_rgba", [255, 212, 108, 120]))
+
+    # Nền pill xanh navy mờ trong suốt + viền vàng mảnh
+    draw = ImageDraw.Draw(canvas)
+    bw_line = max(2, int(round(1.5 * ss)))
+    inset = bw_line // 2
+    draw.rounded_rectangle(
+        [inset, inset, cw - 1 - inset, ch - 1 - inset],
+        radius=ch // 2,
+        fill=bg_rgba,
+        outline=border_rgba,
+        width=bw_line,
+    )
+
+    # Avatar tròn (cắt 88% ở giữa để bóng đèn nổi bật)
+    av_px = av_d * ss
+    av_x = pad_l * ss
+    av_y = (ch - av_px) // 2
+    av_file = Path(brand_dir) / str(brand_cfg.get("avatar") or "")
+    if av_file.exists():
+        av_src = Image.open(av_file).convert("RGBA")
+        sw, sh = av_src.size
+        side = min(sw, sh)
+        inner = max(1, int(round(side * 0.88)))
+        ox0, oy0 = (sw - inner) // 2, (sh - inner) // 2
+        av_crop = av_src.crop((ox0, oy0, ox0 + inner, oy0 + inner)).resize((av_px, av_px), Image.Resampling.LANCZOS)
+        mask = Image.new("L", (av_px * 2, av_px * 2), 0)
+        ImageDraw.Draw(mask).ellipse([0, 0, av_px * 2 - 1, av_px * 2 - 1], fill=255)
+        mask = mask.resize((av_px, av_px), Image.Resampling.LANCZOS)
+        sh_layer = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        ImageDraw.Draw(sh_layer).ellipse([av_x + ss, av_y + 2 * ss, av_x + av_px + ss, av_y + av_px + 2 * ss],
+                                         fill=(0, 0, 0, 145))
+        canvas = Image.alpha_composite(canvas, sh_layer.filter(ImageFilter.GaussianBlur(2.2 * ss)))
+        canvas.paste(av_crop, (av_x, av_y), mask)
+        ring = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        ImageDraw.Draw(ring).ellipse([av_x, av_y, av_x + av_px - 1, av_y + av_px - 1],
+                                     outline=(235, 205, 132, 220), width=max(2, int(round(1.5 * ss))))
+        canvas = Image.alpha_composite(canvas, ring)
+
+    # Vị trí chữ căn giữa theo chiều dọc bằng đúng bbox ascent/descent
+    tx = av_x + av_px + gap * ss - bb[0]
+    ty = (ch - (bb[3] - bb[1])) / 2.0 - bb[1]
+    stroke_w = max(2, int(round(fs * ss * 0.055)))
+
+    # 1) Bóng đổ tối mềm
+    shadow_img = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow_img).text((tx + 2 * ss, ty + 2 * ss), name, font=font,
+                                    fill=(0, 0, 0, 175), stroke_width=stroke_w, stroke_fill=(0, 0, 0, 175))
+    canvas = Image.alpha_composite(canvas, shadow_img.filter(ImageFilter.GaussianBlur(2.5 * ss)))
+
+    # 2) Hào quang vàng ấm
+    glow_img = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    ImageDraw.Draw(glow_img).text((tx, ty), name, font=font,
+                                  fill=glow_rgba, stroke_width=2 * ss, stroke_fill=glow_rgba)
+    canvas = Image.alpha_composite(canvas, glow_img.filter(ImageFilter.GaussianBlur(3.0 * ss)))
+
+    # 3) Viền vàng kim
+    stroke_img = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    ImageDraw.Draw(stroke_img).text((tx, ty), name, font=font,
+                                    fill=(*stroke_rgb, 255), stroke_width=stroke_w, stroke_fill=(*stroke_rgb, 255))
+    canvas = Image.alpha_composite(canvas, stroke_img)
+
+    # 4) Gradient dọc trắng bóng -> vàng champagne
+    glyph_mask = Image.new("L", (cw, ch), 0)
+    ImageDraw.Draw(glyph_mask).text((tx, ty), name, font=font, fill=255)
+    y_top = max(0.0, ty + bb[1])
+    y_bot = min(float(ch), ty + bb[3])
+    span = max(1.0, y_bot - y_top)
+    yy = np.arange(ch, dtype=np.float32)[:, None]
+    t = np.clip((yy - y_top) / span, 0.0, 1.0)
+    grad = np.zeros((ch, cw, 4), dtype=np.uint8)
+    for c_i in range(3):
+        grad[:, :, c_i] = np.round(text_top[c_i] * (1.0 - t) + text_bot[c_i] * t).astype(np.uint8)
+    grad[:, :, 3] = np.array(glyph_mask, dtype=np.uint8)
+    canvas = Image.alpha_composite(canvas, Image.fromarray(grad, mode="RGBA"))
+
+    out = canvas.resize((bw, bh), Image.Resampling.LANCZOS)
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    out.save(str(out_path), format="PNG")
+    return bw, bh
+
+
+def write_ass(path, items, W, H, box, font, size_ratio, notes=(), ad_text=DEFAULT_AD_TEXT, fontpath=None):
+    items = _merge_ad_subs(items, ad_text=ad_text)
     fs = int(round(min(W, H) * size_ratio * (1.15 if H > W else 1.0)))  # video dọc: chữ to hơn chút
     box_cx, box_cy = W / 2, (box[1] + box[3] / 2) * H
     margin_v = int(round(H - box_cy - fs * 0.5))
+    glow_bord = max(6, fs // 7)
+    glow_blur = max(6, fs // 6)
+    avail = W - 2 * (W // 16)
+    width = text_width_fn(fontpath) if fontpath and Path(fontpath).exists() else text_width_fn("")
     out = Path(path)
     with open(out, "w", encoding="utf-8") as f:
         f.write("[Script Info]\nScriptType: v4.00+\nWrapStyle: 0\nScaledBorderAndShadow: yes\n")
@@ -1074,18 +1466,32 @@ def write_ass(path, items, W, H, box, font, size_ratio, notes=()):
                 "Alignment, MarginL, MarginR, MarginV, Encoding\n")
         f.write(f"Style: VI,{font},{fs},&H00FFFFFF,&H000000FF,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,"
                 f"{max(2, fs // 16)},{max(1, fs // 40)},2,{W // 20},{W // 20},{margin_v},1\n")
+        f.write(f"Style: KAGLOW,{font},{fs},&H00EEFF,&H000000FF,&H00C8FF,&H00000000,0,0,0,0,100,100,0,0,1,"
+                f"{glow_bord},0,5,0,0,0,1\n")
+        f.write(f"Style: KAAD,{font},{fs},&H00EEFF,&H000000FF,&H00000000,&H99000000,0,0,0,0,100,100,0,0,1,"
+                f"{max(3, fs // 11)},{max(2, fs // 28)},5,0,0,0,1\n")
         f.write(f"Style: NOTE,{font},{fs},&H00FFFFFF,&H000000FF,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,"
                 f"{max(2, fs // 16)},{max(1, fs // 40)},5,0,0,0,1\n\n")
         f.write("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
         for it in items:
+            if it.get("_is_ad"):
+                txt = it["text"]
+                shrink = min(1.0, avail / max(1.0, width(txt, fs)))
+                fs_tag = f"\\fs{fs * shrink:.0f}" if shrink < 0.999 else ""
+                t0, t1 = ass_time(it["start"]), ass_time(it["end"])
+                f.write(f"Dialogue: 0,{t0},{t1},KAGLOW,,0,0,0,,"
+                        f"{{\\an5\\pos({box_cx:.1f},{box_cy:.1f}){fs_tag}\\blur{glow_blur}\\1a&H55&\\3a&H28&\\fad(120,120)}}{txt}\n")
+                f.write(f"Dialogue: 1,{t0},{t1},KAAD,,0,0,0,,"
+                        f"{{\\an5\\pos({box_cx:.1f},{box_cy:.1f}){fs_tag}\\1c&H00EEFF&\\fad(120,120)}}{txt}\n")
+                continue
             txt = it["text"].replace("\n", "\\N")
             # canh giữa vùng làm mờ (dòng dài tự xuống 2 dòng vẫn nằm giữa vùng mờ)
             f.write(f"Dialogue: 0,{ass_time(it['start'])},{ass_time(it['end'])},VI,,0,0,0,,"
                     f"{{\\an5\\pos({box_cx:.0f},{box_cy:.0f})}}{txt}\n")
         for n in notes:  # chữ chú thích trên hình (không phải lời thoại), đặt đúng chỗ chữ gốc
             x, y, w, h = n["box"]
-            avail = max(w * W, 0.8 * W)  # chữ Việt được phép rộng hơn vùng chữ gốc
-            nfs = int(round(min(h * H * 0.75, fs * 0.9, avail / (max(len(n["text"]), 1) * 0.5))))
+            avail_n = max(w * W, 0.8 * W)  # chữ Việt được phép rộng hơn vùng chữ gốc
+            nfs = int(round(min(h * H * 0.75, fs * 0.9, avail_n / (max(len(n["text"]), 1) * 0.5))))
             txt = n["text"].replace("\n", "\\N")
             f.write(f"Dialogue: 1,{ass_time(n['start'])},{ass_time(n['end'])},NOTE,,0,0,0,,"
                     f"{{\\pos({(x + w / 2) * W:.0f},{(y + h / 2) * H:.0f})\\fs{nfs}\\q2}}{txt}\n")
@@ -1153,10 +1559,12 @@ def _balanced_split(ids, toks, max_words, max_chars):
     return [[i] for i in ids]
 
 
-def karaoke_chunks(subs, words, max_words=5, max_chars=26):
+def karaoke_chunks(subs, words, max_words=5, max_chars=26, ad_text=DEFAULT_AD_TEXT):
     """Gán thời điểm cho từng từ của vietsub (theo giọng lồng tiếng nếu có), rồi cắt thành cụm đều nhau,
-    không để chữ đứng lẻ, không cắt ngang từ ghép."""
-    disp = [(li, tok) for li, it in enumerate(subs) for tok in it["text"].replace("\n", " ").split()]
+    không để chữ đứng lẻ, không cắt ngang từ ghép. Dòng quảng cáo giữ nguyên 1 dòng phát sáng."""
+    subs = _merge_ad_subs(subs, ad_text=ad_text)
+    disp = [(li, tok) for li, it in enumerate(subs) if not it.get("_is_ad")
+            for tok in it["text"].replace("\n", " ").split()]
     times = [None] * len(disp)
     if words:
         a = [_norm_tok(t) for _, t in disp]
@@ -1173,6 +1581,9 @@ def karaoke_chunks(subs, words, max_words=5, max_chars=26):
 
     chunks = []
     for li, it in enumerate(subs):
+        if it.get("_is_ad"):
+            chunks.append(("ad", it))
+            continue
         ids = [i for i, (l, _) in enumerate(disp) if l == li]
         if not ids:
             continue
@@ -1191,7 +1602,7 @@ def karaoke_chunks(subs, words, max_words=5, max_chars=26):
                 last = times[i]
         full_chars = len(" ".join(disp[j][1] for j in ids))
         if len(ids) <= max_words and full_chars <= max_chars:
-            chunks.append(ids)
+            chunks.append(("normal", ids))
         else:
             # Ưu tiên tách tại dấu câu nếu hai nửa đều đủ dài, sau đó chia cân phần còn lại
             segs, cur = [], []
@@ -1207,15 +1618,28 @@ def karaoke_chunks(subs, words, max_words=5, max_chars=26):
                 else:
                     segs.append(cur)
             for seg in segs:
-                chunks.extend(_balanced_split(seg, [disp[i][1] for i in seg], max_words, max_chars))
+                for sub_c in _balanced_split(seg, [disp[i][1] for i in seg], max_words, max_chars):
+                    chunks.append(("normal", sub_c))
     events = []
-    for k, c in enumerate(chunks):
+    for k, (kind, payload) in enumerate(chunks):
+        if kind == "ad":
+            s0, e0 = payload["start"], payload["end"]
+            if k + 1 < len(chunks):
+                nk, npay = chunks[k + 1]
+                nxt = npay["start"] if nk == "ad" else times[npay[0]][0]
+                if nxt > s0:
+                    e0 = min(e0, nxt)
+            events.append({"start": s0, "end": max(e0, s0 + 0.3),
+                           "words": [(ad_text, s0, max(e0, s0 + 0.3))], "full_glow": True})
+            continue
+        c = payload
         s0 = times[c[0]][0]
         e0 = max(times[c[-1]][1], s0 + 0.4) + 0.25
         if k + 1 < len(chunks):
-            nxt = times[chunks[k + 1][0]][0]
+            nk, npay = chunks[k + 1]
+            nxt = npay["start"] if nk == "ad" else times[npay[0]][0]
             e0 = min(e0, nxt) if nxt > s0 else e0
-            if 0 < nxt - e0 < 0.5:
+            if nk == "normal" and 0 < nxt - e0 < 0.5:
                 e0 = nxt  # nối liền cụm sau, tránh nháy
         events.append({"start": s0, "end": max(e0, s0 + 0.3),
                        "words": [(disp[i][1], times[i][0], times[i][1]) for i in c]})
@@ -1297,6 +1721,17 @@ def write_ass_karaoke(path, events, W, H, box, font, size_ratio, notes=(), fontp
                 f"{max(2, nfs // 16)},{max(1, nfs // 40)},5,0,0,0,1\n\n")
         f.write("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
         for ev in events:
+            if ev.get("full_glow"):
+                txt = ev["words"][0][0]
+                shrink = min(1.0, avail / max(1.0, width(txt, fs)))
+                fs_tag = f"\\fs{fs * shrink:.0f}" if shrink < 0.999 else ""
+                cy = min(base_cy, H - (lh * shrink) / 2 - max(10, H * 0.01))
+                t0, t1 = ass_time(ev["start"]), ass_time(ev["end"])
+                f.write(f"Dialogue: 0,{t0},{t1},KAGLOW,,0,0,0,,"
+                        f"{{\\an5\\pos({cx:.1f},{cy:.1f}){fs_tag}\\blur{glow_blur}\\1a&H55&\\3a&H28&\\fad(120,120)}}{txt}\n")
+                f.write(f"Dialogue: 1,{t0},{t1},KA,,0,0,0,,"
+                        f"{{\\an5\\pos({cx:.1f},{cy:.1f}){fs_tag}\\1c&H00EEFF&\\fad(120,120)}}{txt}\n")
+                continue
             words = [w for w, _, _ in ev["words"]]
             pos, nl, shrink = layout_karaoke(words, fs, width, avail, scale, allow_shrink_1line=allow_1line)
             fs_tag = f"\\fs{fs * shrink:.0f}" if shrink < 0.999 else ""
@@ -1560,6 +1995,13 @@ def cmd_render(args):
         mask_input = ["-loop", "1", "-framerate", f"{fps}", "-t", f"{dur:.3f}", "-i", "blur_mask.png"]
         mask_filter = f"[2:v]format=gray,scale={ew}:{eh}[m];[b][m]alphamerge[ba];[base][ba]overlay={ex}:{ey}{enable}[v1];"
 
+    brand_cfg, brand_dir = (None, None) if getattr(args, "no_brand", False) else load_brand_config(
+        getattr(args, "brand_config", None)
+    )
+    if brand_cfg and not brand_cfg.get("enabled", True):
+        brand_cfg, brand_dir = None, None
+    ad_text = (brand_cfg or {}).get("ad_placeholder_text", DEFAULT_AD_TEXT)
+
     fontfile = Path(args.font) if args.font else HERE / "fonts" / "BeVietnamPro-Bold.ttf"
     fontsdir = work / "fonts"
     fontsdir.mkdir(exist_ok=True)
@@ -1582,20 +2024,79 @@ def cmd_render(args):
         max_chars = getattr(args, "karaoke_max_chars", 0) or (
             max(14, int(round(26 * 0.075 / ks))) if H > W else max(46, int(round(max_words * 6.0)))
         )
-        events = karaoke_chunks(subs, words, max_words=max_words, max_chars=max_chars)
+        events = karaoke_chunks(subs, words, max_words=max_words, max_chars=max_chars, ad_text=ad_text)
         write_ass_karaoke(work / "vietsub.ass", events, W, H, [bx / W, by / H, bw / W, bh / H], fontname,
                           ks, notes, fontpath=fontfile, scale=k_scale, glow=is_glow)
         mode_desc = "phát sáng không phóng to" if is_glow else "tô sáng từng từ"
         print(f"  Phụ đề kiểu TikTok ({mode_desc}): {len(events)} cụm, tối đa {max_words} từ/cụm"
               + ("" if words else " (ước lượng theo phụ đề)"))
     else:
-        write_ass(work / "vietsub.ass", subs, W, H, [bx / W, by / H, bw / W, bh / H], fontname, args.font_size, notes)
+        write_ass(work / "vietsub.ass", subs, W, H, [bx / W, by / H, bw / W, bh / H], fontname, args.font_size,
+                  notes, ad_text=ad_text, fontpath=fontfile)
+
+    # Dò và làm mờ UI / watermark / disclaimer ở các góc màn hình
+    ui_regions = []
+    if not getattr(args, "no_blur_ui", False):
+        ui_path = work / "ui_boxes.json"
+        if not ui_path.exists():
+            print("  Đang dò UI / watermark / disclaimer ở các góc…")
+            ui_regions = detect_ui_regions(video, sub_box=box)
+            ui_path.write_text(json.dumps({"version": 1, "regions": ui_regions}, ensure_ascii=False, indent=2),
+                               encoding="utf-8")
+        else:
+            try:
+                raw_ui = json.loads(ui_path.read_text(encoding="utf-8"))
+                ui_regions = raw_ui.get("regions", []) if isinstance(raw_ui, dict) else list(raw_ui)
+            except Exception:
+                ui_regions = []
+        if ui_regions:
+            print("  Làm mờ UI/disclaimer góc: " + ", ".join(r.get("corner", "?") for r in ui_regions))
+
+    # Tạo huy hiệu avatar + tên kênh
+    badge_png = None
+    badge_x = badge_y = 0
+    if brand_cfg:
+        badge_png = work / "brand_badge.png"
+        badge_w, badge_h = render_brand_badge_png(badge_png, brand_cfg, brand_dir, W, H, fontfile)
+        brand_pos = getattr(args, "brand_pos", "auto") or "auto"
+        ui_by_corner = {r.get("corner"): r for r in ui_regions if r.get("corner")}
+        if brand_pos == "auto":
+            chosen_corner = next(
+                (c for c in ("top-left", "top-right", "bottom-right", "bottom-left") if c in ui_by_corner),
+                brand_cfg.get("default_corner", "top-left"),
+            )
+        else:
+            chosen_corner = brand_pos
+        bcfg = brand_cfg.get("badge") or {}
+        mx = int(round(W * float(bcfg.get("margin_x_ratio", 0.014))))
+        my = int(round(H * float(bcfg.get("margin_y_ratio", 0.014))))
+        if chosen_corner == "top-left":
+            badge_x, badge_y = mx, my
+        elif chosen_corner == "top-right":
+            badge_x, badge_y = W - badge_w - mx, my
+        elif chosen_corner == "bottom-left":
+            badge_x, badge_y = mx, H - badge_h - my
+        else:  # bottom-right
+            badge_x, badge_y = W - badge_w - mx, H - badge_h - my
+        if chosen_corner in ui_by_corner:
+            ux0, uy0, uw0, uh0 = ui_by_corner[chosen_corner]["box"]
+            ux1, uy1 = ux0 + uw0, uy0 + uh0
+            cy_ui = int(round(((uy0 + uy1) / 2.0) * H - badge_h / 2.0))
+            if chosen_corner in ("top-left", "bottom-left"):
+                badge_x = max(mx // 2, min(mx, int(round(ux0 * W))))
+            else:
+                badge_x = min(W - badge_w - mx // 2, max(W - badge_w - mx, int(round(ux1 * W - badge_w))))
+            badge_y = cy_ui
+        badge_x = max(0, min(W - badge_w, badge_x))
+        badge_y = max(0, min(H - badge_h, badge_y))
+        print(f"  Chèn nhận diện kênh '{brand_cfg.get('channel_name', '')}' ({badge_w}x{badge_h}) ở {chosen_corner} ({badge_x},{badge_y})")
 
     pts = f"setpts={slow:.4f}*PTS," if abs(slow - 1) > 1e-3 else ""
     vf = (f"[0:v]{pts}scale={W}:{H}:flags=bicubic,fps={fps},format=yuv420p,split[base][t];"
           f"[t]crop={ew}:{eh}:{ex}:{ey},gblur=sigma={sigma:.1f}:steps=3[b];"
           + mask_filter)
     last = "v1"
+    next_idx = 3
     note_inputs = []
     for k, n in enumerate(notes):  # làm mờ chữ chú thích gốc
         x, y, w, h = n["box"]
@@ -1604,10 +2105,33 @@ def cmd_render(args):
         nex, ney, new_, neh = soft_mask(work / f"note_mask_{k}.png", nx, ny, nw, nh)
         note_inputs += ["-loop", "1", "-framerate", f"{fps}", "-t", f"{dur:.3f}", "-i", f"note_mask_{k}.png"]
         vf += (f"[{last}]split[n{k}a][n{k}b];[n{k}b]crop={new_}:{neh}:{nex}:{ney},"
-               f"gblur=sigma={max(8, nh / 2.4):.1f}:steps=3[n{k}c];[{3 + k}:v]format=gray,scale={new_}:{neh}[n{k}m];"
+               f"gblur=sigma={max(8, nh / 2.4):.1f}:steps=3[n{k}c];[{next_idx}:v]format=gray,scale={new_}:{neh}[n{k}m];"
                f"[n{k}c][n{k}m]alphamerge[n{k}d];"
                f"[n{k}a][n{k}d]overlay={nex}:{ney}:enable='between(t,{n['start']:.2f},{n['end']:.2f})'[n{k}];")
         last = f"n{k}"
+        next_idx += 1
+    ui_inputs = []
+    for u, reg in enumerate(ui_regions):
+        ux, uy, uw, uh = reg["box"]
+        ux_p = max(0, int(ux * W) // 2 * 2)
+        uy_p = max(0, int(uy * H) // 2 * 2)
+        uw_p = min(W - ux_p, max(16, int(uw * W) // 2 * 2))
+        uh_p = min(H - uy_p, max(16, int(uh * H) // 2 * 2))
+        uex, uey, uew, ueh = soft_mask(work / f"ui_mask_{u}.png", ux_p, uy_p, uw_p, uh_p)
+        u_sigma = min(max(12.0, uh_p / 1.8), max(10.0, min(uew, ueh) / 2.2))
+        ui_inputs += ["-loop", "1", "-framerate", f"{fps}", "-t", f"{dur:.3f}", "-i", f"ui_mask_{u}.png"]
+        vf += (f"[{last}]split[u{u}a][u{u}b];[u{u}b]crop={uew}:{ueh}:{uex}:{uey},"
+               f"gblur=sigma={u_sigma:.1f}:steps=3[u{u}c];[{next_idx}:v]format=gray,scale={uew}:{ueh}[u{u}m];"
+               f"[u{u}c][u{u}m]alphamerge[u{u}d];"
+               f"[u{u}a][u{u}d]overlay={uex}:{uey}[u{u}];")
+        last = f"u{u}"
+        next_idx += 1
+    brand_inputs = []
+    if badge_png is not None and badge_png.exists():
+        brand_inputs = ["-i", "brand_badge.png"]
+        vf += f"[{next_idx}:v]format=rgba[bdg];[{last}][bdg]overlay={badge_x}:{badge_y}[vb];"
+        last = "vb"
+        next_idx += 1
     vf += f"[{last}]subtitles=vietsub.ass:fontsdir=fonts,format=yuv420p[vout]"
 
     inputs = ["-i", str(video)]
@@ -1615,7 +2139,7 @@ def cmd_render(args):
         inputs += ["-i", str(Path(args.dub).resolve())]
     else:
         inputs += ["-f", "lavfi", "-t", "1", "-i", "anullsrc=r=48000:cl=stereo"]
-    inputs += mask_input + note_inputs
+    inputs += mask_input + note_inputs + ui_inputs + brand_inputs
     if args.dub:
         tempo = f"atempo={1 / slow:.4f}," if abs(slow - 1) > 1e-3 else ""
         af = (f"[0:a]{tempo}aresample=48000,aformat=channel_layouts=stereo,volume={args.orig_volume}[o];"
@@ -1723,7 +2247,8 @@ def cmd_all(args):
                                        region=args.region, fps=5))
     if not has(vi):
         cmd_translate(argparse.Namespace(srt=str(zh), out=str(vi), source="auto",
-                                         keep_currency=getattr(args, "keep_currency", False)))
+                                         keep_currency=getattr(args, "keep_currency", False),
+                                         translate_ads=False))
         if args.review:
             input(f"\n>>> Hãy mở {vi} để sửa bản dịch, lưu lại rồi nhấn Enter để tiếp tục…")
     if not has(script) or newer(vi, script):  # sửa vi.srt -> làm lại lời đọc
@@ -1744,6 +2269,8 @@ def cmd_all(args):
             write_if_changed(rwork / src.name, scaled_srt(src, slow))
         if has(work / "blur_box.json"):
             write_if_changed(rwork / "blur_box.json", (work / "blur_box.json").read_text(encoding="utf-8"))
+        if has(work / "ui_boxes.json"):
+            write_if_changed(rwork / "ui_boxes.json", (work / "ui_boxes.json").read_text(encoding="utf-8"))
         if has(work / "blur_boxes.json"):
             bb = json.loads((work / "blur_boxes.json").read_text(encoding="utf-8"))
             for c in bb:
@@ -1772,7 +2299,11 @@ def cmd_all(args):
                                   maxrate=None, limit=None,
                                   overlays=str(overlays) if has(overlays) else None, slow=slow, style=args.style,
                                   karaoke_size=args.karaoke_size, karaoke_scale=args.karaoke_scale,
-                                  karaoke_max_words=args.karaoke_max_words, karaoke_max_chars=args.karaoke_max_chars))
+                                  karaoke_max_words=args.karaoke_max_words, karaoke_max_chars=args.karaoke_max_chars,
+                                  no_brand=getattr(args, "no_brand", False),
+                                  brand_config=getattr(args, "brand_config", None),
+                                  brand_pos=getattr(args, "brand_pos", "auto"),
+                                  no_blur_ui=getattr(args, "no_blur_ui", False)))
 
 
 def main():
@@ -1791,6 +2322,7 @@ def main():
     p.add_argument("srt"); p.add_argument("--out", default="vi.srt")
     p.add_argument("--source", default="auto", help="ngôn ngữ gốc: auto (tự nhận), zh-CN, en…")
     p.add_argument("--keep-currency", action="store_true", help="giữ nguyên đơn vị tiền tệ gốc, không quy đổi sang VND")
+    p.add_argument("--translate-ads", action="store_true", help="vẫn dịch các câu quảng cáo (mặc định: bỏ qua, ghi 'Quảng Cáo Tạm Không Dịch')")
     p.set_defaults(fn=cmd_translate)
 
     p = sp.add_parser("script", help="vi.srt -> kịch bản lồng tiếng vi_dub.srt")
@@ -1842,6 +2374,11 @@ def main():
                    help="số từ tối đa mỗi cụm/dòng (0 = tự động: 5 dọc, 9 ngang)")
     p.add_argument("--karaoke-max-chars", type=int, default=0,
                    help="số ký tự tối đa mỗi cụm/dòng (0 = tự động)")
+    p.add_argument("--no-brand", action="store_true", help="tắt chèn avatar + tên kênh")
+    p.add_argument("--brand-config", help="đường dẫn file brand.json tuỳ chỉnh (mặc định: scripts/brand/brand.json)")
+    p.add_argument("--brand-pos", choices=["auto", "top-left", "top-right", "bottom-left", "bottom-right"], default="auto",
+                   help="góc chèn avatar + tên kênh (auto = đè lên UI/disclaimer vừa dò, hoặc top-left)")
+    p.add_argument("--no-blur-ui", action="store_true", help="tắt tự dò và làm mờ UI/disclaimer góc")
     p.set_defaults(fn=cmd_render)
 
     p = sp.add_parser("voices", help="liệt kê + tạo file nghe thử các giọng VieNeu")
@@ -1882,6 +2419,11 @@ def main():
                    help="số từ tối đa mỗi cụm/dòng (0 = tự động: 5 dọc, 9 ngang)")
     p.add_argument("--karaoke-max-chars", type=int, default=0,
                    help="số ký tự tối đa mỗi cụm/dòng (0 = tự động)")
+    p.add_argument("--no-brand", action="store_true", help="tắt chèn avatar + tên kênh")
+    p.add_argument("--brand-config", help="đường dẫn file brand.json tuỳ chỉnh (mặc định: scripts/brand/brand.json)")
+    p.add_argument("--brand-pos", choices=["auto", "top-left", "top-right", "bottom-left", "bottom-right"], default="auto",
+                   help="góc chèn avatar + tên kênh (auto = đè lên UI/disclaimer vừa dò, hoặc top-left)")
+    p.add_argument("--no-blur-ui", action="store_true", help="tắt tự dò và làm mờ UI/disclaimer góc")
     p.set_defaults(fn=cmd_all)
 
     args = ap.parse_args()

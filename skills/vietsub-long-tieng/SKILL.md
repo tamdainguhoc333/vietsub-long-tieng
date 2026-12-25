@@ -42,6 +42,9 @@ Khi đó **làm luôn theo cách A** (render trong sandbox và gửi lên chat),
 | Kiểu phụ đề | `phụ đề: TikTok` (karaoke) / `phụ đề: TikTok phát sáng không phóng to` (`karaoke-glow`) / `phụ đề: thường` | Video dọc: karaoke. Video ngang: thường |
 | Từ lóng, cách dịch | `từ lóng: A = B`, `xưng hô: ...` | Theo mục "Dịch" bên dưới |
 | Tiền tệ | `giữ nguyên tiền tệ gốc` | Tự động quy đổi mọi đơn vị tiền tệ (tệ/CNY, đô/USD, yên/JPY, won/KRW, euro/EUR…) sang VND theo tỉ giá hiện tại và làm tròn tự nhiên |
+| Nhận diện kênh | `tắt logo kênh` (`--no-brand`) / `đặt góc ...` (`--brand-pos`) | Tự động nhớ bộ nhận diện kênh **NHỮNG ĐIỀU ÍT AI BIẾT** (`scripts/brand/`), chèn avatar tròn + tên kênh lên góc có UI/disclaimer (hoặc góc trên bên trái) |
+| Làm mờ UI / disclaimer | `không làm mờ UI góc` (`--no-blur-ui`) | Tự dò watermark/logo/disclaimer góc (`即梦AI`, `可灵AI`, `本视频由…制作`, `仅供参考`, `剧情演绎`…), lưu `ui_boxes.json`, làm mờ mượt rồi chèn đè avatar + tên kênh |
+| Phần quảng cáo | `vẫn dịch quảng cáo` (`--translate-ads`) | Không dịch và không lồng tiếng quảng cáo; vẫn làm mờ phụ đề gốc và hiện `Quảng Cáo Tạm Không Dịch` phát sáng nguyên dòng (karaoke-glow) |
 | Vùng làm mờ | `làm mờ cố định` (`--blur-mode fixed`) | Mặc định làm mờ động ôm sát từng câu phụ đề gốc (`--blur-mode dynamic`) qua 1 mặt nạ xám động, gần như không làm chậm render |
 | Gửi bản nào | `gửi kèm file srt`, `gửi cả bản không làm chậm` | Chỉ gửi video, kèm một dòng nói giọng nào, chậm bao nhiêu, kiểu phụ đề nào |
 | Chép video vào thư mục máy | `video cuối cùng tải lên folder "Reel"` | Không chép. Khi được nhờ: `device_commit_files` với `fileUuid` của video đã gửi lên chat (hoặc `stagedPath` dưới `/mnt/user-data/outputs/`, ≤ 25 MB), đặt tên theo kiểu file đã có trong thư mục đó (hiện là `<tên video gốc>_vietsub_ThienMinh_1.25x.mp4`) |
@@ -174,6 +177,18 @@ Nếu có shell chạy thẳng trên máy Windows (ví dụ `device_bash` chạy
 
   Các chữ "fucking" chỉ để nhấn mạnh thì không chèn chửi thề mỗi câu (có thể dùng "vãi chưởng" một hai chỗ). Chữ hiện khác lời đọc (như "cmn") vẫn tô sáng đúng từ khi chạy karaoke.
 - **Chữ chú thích trên hình** (không phải lời thoại): quét toàn khung hình mỗi giây một lần bằng OCR, rồi ghi vào `overlays.json`, mỗi mục gồm `[{start, end, box:[x, y, w, h], zh, text}]`. Thêm lề cho `box` (y bớt 0.012, cao thêm 0.03). Bỏ qua khung tiêu đề đồ hoạ lớn.
+- **Bộ nhận diện kênh gắn sẵn (`scripts/brand/`):**
+  - Plugin đã lưu sẵn bộ nhận diện kênh **NHỮNG ĐIỀU ÍT AI BIẾT** (`avatar_nhung_dieu_it_ai_biet.jpg`, `anh_bia_nhung_dieu_it_ai_biet.jpg`, `brand.json`) nên mỗi lần dựng video sẽ tự động nhớ và chèn huy hiệu avatar tròn + tên kênh (phong cách navy mờ + viền vàng + chữ trắng-vàng bóng).
+  - Tùy chỉnh nhanh bằng `--brand-pos auto|top-left|top-right|bottom-left|bottom-right`, `--brand-config <file.json>`, hoặc tắt bằng `--no-brand`.
+- **Tự động nhận diện & làm mờ UI / disclaimer góc màn hình:**
+  - `extract` và `render` tự dò watermark AI / nền tảng / disclaimer ở dải trên và dưới khung hình (`即梦AI`, `可灵AI`, `剪映`, `抖音`, `本视频由…制作`, `AI生成`, `仅供参考`, `剧情演绎`, `请勿模仿`…), bỏ qua vùng phụ đề chính, lưu vào `ui_boxes.json`.
+  - Khi render, công cụ tự làm mờ mượt các vùng này và với `--brand-pos auto` sẽ chèn đè avatar + tên kênh lên đúng góc đó (nếu không phát hiện UI thì chèn mặc định ở góc trên bên trái). Tắt bằng `--no-blur-ui`.
+- **Xử lý phần quảng cáo:**
+  - Các câu quảng cáo / tài trợ / bán hàng **không cần dịch và không lồng tiếng**.
+  - Giữ nguyên mốc phụ đề gốc trong `zh.srt` để công cụ **vẫn làm mờ phụ đề cũ** ở đoạn quảng cáo.
+  - Ghi đúng `Quảng Cáo Tạm Không Dịch` vào `vi.srt` (có thể gộp các dòng quảng cáo liên tiếp thành 1 khối cho mượt).
+  - Bỏ hoàn toàn các dòng quảng cáo khỏi `vi_dub.srt` (`script` / `to_speech_text` tự động bỏ qua `Quảng Cáo Tạm Không Dịch`, `[AD]`, `[QC]`).
+  - Khi render, dòng `Quảng Cáo Tạm Không Dịch` tự động phát sáng highlight **nguyên dòng** theo hiệu ứng `karaoke-glow` ở cả 3 kiểu phụ đề (`classic`, `karaoke`, `karaoke-glow`).
 - **Dấu câu quyết định chỗ nghỉ của giọng đọc:** các dòng nối tiếp (dòng sau viết thường) được đọc liền, không tự chèn dấu phẩy. Muốn giọng nghỉ ở đâu thì đặt dấu phẩy ở cuối dòng đó trong bản dịch. Dòng sau viết hoa là câu mới.
 - **Sửa code xong muốn lồng lại** dù `vi_dub.srt` không đổi: xoá `W/cham_<k>x/dub_<giọng>.wav` (và `.log.json`, `.words.json`) rồi chạy lại `all`.
 

@@ -6,11 +6,17 @@ Plugin đóng gói skill làm vietsub và lồng tiếng Việt cho video có ph
 - **Skill:** `skills/vietsub-long-tieng/SKILL.md`
 - **Tài liệu tham khảo:** `skills/vietsub-long-tieng/references/`
 - **Script chính:** `skills/vietsub-long-tieng/scripts/vietsub_dub.py`
+- **Bộ nhận diện kênh gắn sẵn:** `skills/vietsub-long-tieng/scripts/brand/` (`brand.json`, avatar và ảnh bìa kênh **NHỮNG ĐIỀU ÍT AI BIẾT**)
 
 ## Đường dẫn model & công cụ trên máy
 - **Script chính:** `skills/vietsub-long-tieng/scripts/vietsub_dub.py`
 - **Model Piper offline:** `skills/vietsub-long-tieng/scripts/models/` (`vi_VN-vais1000-medium.onnx`)
 - **Cache model VieNeu (HuggingFace Hub):** `C:\Users\ngqmi\.cache\huggingface\hub\` (chứa `models--pnnbao-ump--VieNeu-TTS-v3-Turbo` và `models--OpenMOSS-Team--MOSS-Audio-Tokenizer-Nano-ONNX`)
+
+## Phiên bản 1.4.0 (25/12/2026)
+- Gắn sẵn bộ nhận diện kênh **NHỮNG ĐIỀU ÍT AI BIẾT** trong `scripts/brand/` (`brand.json`, avatar, ảnh bìa) để tự nhớ mỗi khi dựng video.
+- Tự động nhận diện watermark / logo / disclaimer góc màn hình (`ui_boxes.json`), làm mờ mượt và chèn đè huy hiệu avatar + tên kênh (`--brand-pos auto`, `--no-brand`, `--no-blur-ui`).
+- Phần quảng cáo tự bỏ dịch và không lồng tiếng, vẫn làm mờ phụ đề gốc và hiển thị `Quảng Cáo Tạm Không Dịch` phát sáng nguyên dòng theo hiệu ứng `karaoke-glow` (`--translate-ads` để dịch lại nếu muốn).
 
 ## Phiên bản 1.2.0 (13/12/2026)
 - Hợp nhất với bản skill của Claude: chia cụm phụ đề karaoke đều nhau, không để một chữ đứng lẻ, không cắt ngang từ ghép; các dòng nối tiếp được đọc liền, không tự chèn dấu phẩy; lưu `ocr_frames.json` khi đọc phụ đề.
